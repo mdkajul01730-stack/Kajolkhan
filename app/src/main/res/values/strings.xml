@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">BhashaPlay</string>
+    <string name="tagline">MX-Style AI Dubbing Player</string>
+    <string name="pick_video">Pick Video</string>
+    <string name="browse_files">Browse Files</string>
+    <string name="add_stream_url">Stream URL</string>
+    <string name="ai_dubbing_title">AI Voice &amp; Subtitles</string>
+    <string name="retry">Retry</string>
+    <string name="empty_library_title">No videos found</string>
+    <string name="empty_library_hint">Pick any movie, short video, or paste a stream link to watch in Bengali, Hindi, or any language.</string>
+</resources>

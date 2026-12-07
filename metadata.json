@@ -1,0 +1,6 @@
+{
+  "name": "BhashaPlay",
+  "description": "MX-style video player with AI translation and voice dubbing into Bengali, Hindi, and other languages.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
