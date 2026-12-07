@@ -21,6 +21,14 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -d "${ANDROID_HOME}/cmdline-tools/latest/bin" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
 
       - name: Prepare keystores for Debug and Release APKs
         run: |
@@ -43,8 +51,7 @@ jobs:
           STORE_PASSWORD: bhashaplay123
           KEY_PASSWORD: bhashaplay123
         run: |
-          chmod +x gradlew
-          ./gradlew assembleRelease assembleDebug --no-daemon
+          gradle assembleRelease assembleDebug --no-daemon
 
       - name: Upload BhashaPlay Release APK
         uses: actions/upload-artifact@v4
