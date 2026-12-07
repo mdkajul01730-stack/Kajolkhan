@@ -689,7 +689,14 @@ private fun VideoLibraryCard(
                         color = if (isShort) WarmAmber else ElectricCyan
                     )
                     if (video.resolution.isNotBlank()) {
-                        BadgePill(text = video.resolution, color = TextSecondary)
+                        val height = video.resolution.substringAfter('x').toIntOrNull() ?: 0
+                        val badge = when {
+                            height >= 2160 -> "4K"
+                            height >= 1080 -> "FHD"
+                            height >= 720 -> "HD"
+                            else -> video.resolution
+                        }
+                        BadgePill(text = badge, color = if (height >= 720) ElectricCyan else TextSecondary)
                     }
                     if (video.cachedDubLanguages.isNotBlank()) {
                         BadgePill(

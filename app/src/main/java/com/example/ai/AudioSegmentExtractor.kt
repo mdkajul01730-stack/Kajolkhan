@@ -5,18 +5,17 @@ import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 private const val TAG = "AudioSegmentExtractor"
-private const val MAX_INLINE_AUDIO_BYTES = 14 * 1024 * 1024 // Stay well under Gemini 20MB inline limit
+private const val MAX_INLINE_AUDIO_BYTES = 12 * 1024 * 1024 // Well below Gemini 20MB inline limit
+private const val MAX_EXTRACT_WALL_MS = 25_000L
 
 data class ExtractedAudioSegment(
     val bytes: ByteArray,
@@ -33,7 +32,7 @@ object AudioSegmentExtractor {
         context: Context,
         videoUri: Uri,
         startMs: Long,
-        windowMs: Long = 60_000L
+        windowMs: Long = 25_000L
     ): ExtractedAudioSegment = withContext(Dispatchers.IO) {
         val scheme = videoUri.scheme?.lowercase().orEmpty()
         if (videoUri.toString().contains(".m3u8", ignoreCase = true) ||
@@ -78,19 +77,8 @@ object AudioSegmentExtractor {
             val sourceMime = audioFormat.getString(MediaFormat.KEY_MIME).orEmpty()
             extractor.selectTrack(audioTrackIndex)
 
-            // Fast zero-reencode path for AAC / Opus / Vorbis containers
-            if (sourceMime == MediaFormat.MIMETYPE_AUDIO_AAC ||
-                sourceMime == MediaFormat.MIMETYPE_AUDIO_OPUS ||
-                sourceMime == MediaFormat.MIMETYPE_AUDIO_VORBIS
-            ) {
-                val muxed = tryMuxPassThrough(context, extractor, audioFormat, sourceMime, startMs, windowMs)
-                if (muxed != null) return@withContext muxed
-                // Reset track selection before falling back to universal PCM decode
-                extractor.unselectTrack(audioTrackIndex)
-                extractor.selectTrack(audioTrackIndex)
-            }
-
-            // Universal fallback: decode any audio codec (MP3, AC3, E-AC3, FLAC, PCM, etc.) to compact 16kHz Mono WAV
+            // Always decode to 16kHz Mono PCM WAV ("audio/wav"), which is universally accepted
+            // by Gemini multimodal models and works across AAC, MP3, AC3, Opus, Vorbis, FLAC, etc.
             decodeToCompactWav(extractor, audioFormat, sourceMime, startMs, windowMs)
         } finally {
             try {
@@ -101,88 +89,6 @@ object AudioSegmentExtractor {
                 pfd?.close()
             } catch (_: Exception) {
             }
-        }
-    }
-
-    private fun tryMuxPassThrough(
-        context: Context,
-        extractor: MediaExtractor,
-        audioFormat: MediaFormat,
-        sourceMime: String,
-        startMs: Long,
-        windowMs: Long
-    ): ExtractedAudioSegment? {
-        var muxer: MediaMuxer? = null
-        val tempFile = File.createTempFile("bhashaplay_seg_", ".tmp", context.cacheDir)
-        return try {
-            val (outputFormat, outputMime) = when (sourceMime) {
-                MediaFormat.MIMETYPE_AUDIO_OPUS,
-                MediaFormat.MIMETYPE_AUDIO_VORBIS ->
-                    MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM to "audio/webm"
-                else -> MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4 to "audio/mp4"
-            }
-
-            val startUs = startMs.coerceAtLeast(0L) * 1000L
-            val endUs = startUs + windowMs * 1000L
-            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-
-            muxer = MediaMuxer(tempFile.absolutePath, outputFormat)
-            val muxTrackIndex = muxer.addTrack(audioFormat)
-            muxer.start()
-
-            val maxInputSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(64 * 1024, 512 * 1024)
-            } else {
-                256 * 1024
-            }
-            val buffer = ByteBuffer.allocate(maxInputSize)
-            val bufferInfo = MediaCodec.BufferInfo()
-
-            var firstSampleUs = -1L
-            var lastSampleUs = startUs
-            var writtenSamples = 0
-
-            while (true) {
-                bufferInfo.offset = 0
-                bufferInfo.size = extractor.readSampleData(buffer, 0)
-                if (bufferInfo.size < 0) break
-
-                val sampleTimeUs = extractor.sampleTime
-                if (sampleTimeUs > endUs) break
-
-                if (sampleTimeUs >= startUs - 500_000L) {
-                    if (firstSampleUs < 0L) firstSampleUs = sampleTimeUs
-                    lastSampleUs = sampleTimeUs
-                    bufferInfo.presentationTimeUs = (sampleTimeUs - firstSampleUs).coerceAtLeast(0L)
-                    bufferInfo.flags = extractor.sampleFlags
-                    muxer.writeSampleData(muxTrackIndex, buffer, bufferInfo)
-                    writtenSamples++
-                }
-                extractor.advance()
-                if (tempFile.length() > MAX_INLINE_AUDIO_BYTES) break
-            }
-
-            muxer.stop()
-            muxer.release()
-            muxer = null
-
-            if (writtenSamples == 0 || !tempFile.exists() || tempFile.length() == 0L) {
-                null
-            } else {
-                val bytes = tempFile.readBytes()
-                val actualStart = if (firstSampleUs >= 0L) firstSampleUs / 1000L else startMs
-                val actualEnd = (lastSampleUs / 1000L).coerceAtLeast(actualStart + 1000L)
-                ExtractedAudioSegment(bytes, outputMime, actualStart, actualEnd)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Mux pass-through unavailable for $sourceMime, falling back to PCM decoder", e)
-            null
-        } finally {
-            try {
-                muxer?.release()
-            } catch (_: Exception) {
-            }
-            tempFile.delete()
         }
     }
 
@@ -222,6 +128,7 @@ object AudioSegmentExtractor {
 
         var firstSampleUs = -1L
         var lastSampleUs = startUs
+        val wallStart = System.currentTimeMillis()
 
         try {
             decoder.configure(audioFormat, null, null, 0)
@@ -233,20 +140,28 @@ object AudioSegmentExtractor {
             var resamplePhase = 0.0
 
             while (!sawOutputEos) {
+                if (System.currentTimeMillis() - wallStart > MAX_EXTRACT_WALL_MS) {
+                    Log.w(TAG, "Audio decode hit wall-time cap; using extracted audio so far")
+                    break
+                }
+
                 if (!sawInputEos) {
                     val inIdx = decoder.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sampleSize = extractor.readSampleData(inBuf, 0)
-                        val sampleTime = extractor.sampleTime
-                        if (sampleSize < 0 || sampleTime > endUs) {
-                            decoder.queueInputBuffer(
-                                inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                            )
-                            sawInputEos = true
-                        } else {
-                            decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
-                            extractor.advance()
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            val sampleTime = extractor.sampleTime
+                            if (sampleSize < 0 || sampleTime > endUs) {
+                                decoder.queueInputBuffer(
+                                    inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                sawInputEos = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
                 }
@@ -328,8 +243,13 @@ object AudioSegmentExtractor {
         initialPhase: Double,
         dest: ByteArrayOutputStream
     ): Double {
-        val bytesPerSample = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-        val totalFrames = byteSize / (bytesPerSample * channelCount)
+        val bytesPerSample = when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> 4
+            AudioFormat.ENCODING_PCM_8BIT -> 1
+            else -> 2
+        }
+        val frameBytes = bytesPerSample * channelCount
+        val totalFrames = byteSize / frameBytes.coerceAtLeast(1)
         if (totalFrames <= 0) return initialPhase
 
         val step = inputSampleRate.toDouble() / targetSampleRate.toDouble()
@@ -337,12 +257,13 @@ object AudioSegmentExtractor {
         val outShortBuf = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN)
 
         for (frame in 0 until totalFrames) {
+            if (outBuf.remaining() < frameBytes) break
             var sum = 0f
             for (ch in 0 until channelCount) {
-                val sample = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                    (outBuf.getFloat() * 32767f).coerceIn(-32768f, 32767f)
-                } else {
-                    outBuf.getShort().toFloat()
+                val sample = when (pcmEncoding) {
+                    AudioFormat.ENCODING_PCM_FLOAT -> (outBuf.getFloat() * 32767f).coerceIn(-32768f, 32767f)
+                    AudioFormat.ENCODING_PCM_8BIT -> ((outBuf.get().toInt() and 0xFF) - 128) * 256f
+                    else -> outBuf.getShort().toFloat()
                 }
                 sum += sample
             }
@@ -371,8 +292,8 @@ object AudioSegmentExtractor {
         header.putInt(totalDataLen)
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16) // PCM chunk size
-        header.putShort(1.toShort()) // AudioFormat = 1 (PCM)
+        header.putInt(16)
+        header.putShort(1.toShort())
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)

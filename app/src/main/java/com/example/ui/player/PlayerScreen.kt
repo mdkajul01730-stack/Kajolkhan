@@ -489,20 +489,20 @@ fun PlayerScreen(
             }
         }
 
-        // Top Translucent AI Status Pill (always visible briefly when translating or on error)
-        if (!showControls &&
-            (uiState.aiDubState is AiDubState.ExtractingAudio ||
-                uiState.aiDubState is AiDubState.Translating ||
-                uiState.aiDubState is AiDubState.Error)
+        // Top Translucent AI Status / Error Pill (always visible during translation or on error)
+        if (uiState.aiDubState is AiDubState.ExtractingAudio ||
+            uiState.aiDubState is AiDubState.Translating ||
+            uiState.aiDubState is AiDubState.Error
         ) {
             AiMiniStatusBanner(
                 aiDubState = uiState.aiDubState,
                 language = uiState.preferences.targetLanguage,
+                onRetry = viewModel::translateCurrentScene,
                 onClick = { showAiSheet = true },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 12.dp)
+                    .padding(top = if (showControls && !uiState.isLocked) 66.dp else 12.dp, start = 16.dp, end = 16.dp)
             )
         }
 
@@ -885,23 +885,24 @@ fun PlayerScreen(
 private fun AiMiniStatusBanner(
     aiDubState: AiDubState,
     language: DubbingLanguage,
+    onRetry: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
-        color = ObsidianBg.copy(alpha = 0.85f),
-        shape = RoundedCornerShape(999.dp),
+        color = ObsidianBg.copy(alpha = 0.90f),
+        shape = RoundedCornerShape(16.dp),
         modifier = modifier.clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             when (aiDubState) {
                 is AiDubState.ExtractingAudio -> {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ElectricCyan)
-                    Text("Analyzing audio...", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
+                    Text("Extracting audio (${aiDubState.segmentLabel})...", style = MaterialTheme.typography.labelMedium, color = ElectricCyan)
                 }
                 is AiDubState.Translating -> {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = WarmAmber)
@@ -909,7 +910,23 @@ private fun AiMiniStatusBanner(
                 }
                 is AiDubState.Error -> {
                     Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CoralError, modifier = Modifier.size(16.dp))
-                    Text("Dubbing error • Tap for details", style = MaterialTheme.typography.labelMedium, color = CoralError)
+                    Text(
+                        text = aiDubState.message,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CoralError,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = "Retry",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ElectricCyan,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clickable(onClick = onRetry)
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
                 }
                 else -> Unit
             }

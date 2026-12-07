@@ -151,6 +151,19 @@ fun TracksAndSpeedSheet(
                 }
             }
 
+            if (uiState.videoTracks.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Video Quality (HD / FHD / 4K)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextSecondary
+                    )
+                }
+                items(uiState.videoTracks) { track ->
+                    TrackRow(track = track, onClick = { onSelectTrack(track) })
+                }
+            }
+
             if (uiState.audioTracks.isNotEmpty()) {
                 item {
                     Text(

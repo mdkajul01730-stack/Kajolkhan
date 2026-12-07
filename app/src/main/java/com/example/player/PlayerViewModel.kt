@@ -14,6 +14,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.ai.AudioExtractionException
@@ -40,7 +42,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val TAG = "PlayerViewModel"
-private const val SEGMENT_WINDOW_MS = 60_000L
+private const val SEGMENT_WINDOW_MS = 25_000L
 
 enum class MxAspectMode(val label: String, val resizeMode: Int) {
     FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
@@ -82,6 +84,7 @@ data class PlayerUiState(
     val activeCue: DubbedCue? = null,
     val ttsStatus: TtsStatus = TtsStatus.INITIALIZING,
     val isSpeakingDub: Boolean = false,
+    val videoTracks: List<MediaTrackInfo> = emptyList(),
     val audioTracks: List<MediaTrackInfo> = emptyList(),
     val subtitleTracks: List<MediaTrackInfo> = emptyList()
 )
@@ -95,7 +98,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val aiRepo = GeminiTranslationRepository()
     val voiceEngine = DubbingVoiceEngine(application)
 
-    val exoPlayer: ExoPlayer = ExoPlayer.Builder(application).build()
+    private val renderersFactory = DefaultRenderersFactory(application)
+        .setEnableDecoderFallback(true)
+
+    private val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(15_000, 50_000, 2_000, 4_000)
+        .build()
+
+    val exoPlayer: ExoPlayer = ExoPlayer.Builder(application, renderersFactory)
+        .setLoadControl(loadControl)
+        .build()
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -562,26 +574,55 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             .build()
     }
 
+    fun clearVideoTrackOverride() {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .build()
+    }
+
     private fun extractTrackLists(tracks: Tracks) {
+        val video = mutableListOf<MediaTrackInfo>()
         val audio = mutableListOf<MediaTrackInfo>()
         val subs = mutableListOf<MediaTrackInfo>()
         tracks.groups.forEachIndexed { gIndex, group ->
             for (tIndex in 0 until group.length) {
                 val format = group.getTrackFormat(tIndex)
-                val lang = format.language ?: "und"
-                val label = format.label ?: lang.uppercase()
-                val info = MediaTrackInfo(
-                    groupIndex = gIndex,
-                    trackIndex = tIndex,
-                    label = "$label (${format.codecs ?: "track"})",
-                    isSelected = group.isTrackSelected(tIndex),
-                    trackType = group.type
-                )
-                if (group.type == C.TRACK_TYPE_AUDIO) audio.add(info)
-                if (group.type == C.TRACK_TYPE_TEXT) subs.add(info)
+                val info = if (group.type == C.TRACK_TYPE_VIDEO) {
+                    val h = format.height
+                    val qualityTag = when {
+                        h >= 2160 -> "4K (${format.width}x$h)"
+                        h >= 1080 -> "1080p FHD (${format.width}x$h)"
+                        h >= 720 -> "720p HD (${format.width}x$h)"
+                        h > 0 -> "${h}p (${format.width}x$h)"
+                        else -> "Video Track"
+                    }
+                    MediaTrackInfo(
+                        groupIndex = gIndex,
+                        trackIndex = tIndex,
+                        label = qualityTag,
+                        isSelected = group.isTrackSelected(tIndex),
+                        trackType = group.type
+                    )
+                } else {
+                    val lang = format.language ?: "und"
+                    val label = format.label ?: lang.uppercase()
+                    MediaTrackInfo(
+                        groupIndex = gIndex,
+                        trackIndex = tIndex,
+                        label = "$label (${format.codecs ?: "track"})",
+                        isSelected = group.isTrackSelected(tIndex),
+                        trackType = group.type
+                    )
+                }
+                when (group.type) {
+                    C.TRACK_TYPE_VIDEO -> video.add(info)
+                    C.TRACK_TYPE_AUDIO -> audio.add(info)
+                    C.TRACK_TYPE_TEXT -> subs.add(info)
+                }
             }
         }
-        _uiState.update { it.copy(audioTracks = audio, subtitleTracks = subs) }
+        _uiState.update { it.copy(videoTracks = video, audioTracks = audio, subtitleTracks = subs) }
     }
 
     fun pauseAndSaveOnExit() {
